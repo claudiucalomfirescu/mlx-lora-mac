@@ -1,72 +1,114 @@
-#!/usr/bin/env python3
-"""Tests of scripts/run_guarded.py with fake `vm_stat` and `footprint` programs (no model, no GPU, any OS).
-Run: python3 tests/test_run_guarded.py     (the default MLX-job pattern is replaced here so other processes cannot interfere)
-Checks: normal job and guard record with log tail; an earlier attempt's log is kept, not overwritten; pause file (10);
-too little free memory (3); competing process via --block-on (3); footprint over the threshold kills the job (9)."""
-import json, os, pathlib, subprocess, sys, tempfile, time
+"""The memory watchdog, with stand-ins for `vm_stat` and `footprint`: no model, no GPU, any OS."""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-G = str(ROOT / "scripts" / "run_guarded.py")
-fails = []
-MARK = f"guard-test-marker-{os.getpid()}"
-NOMATCH = f"no-process-has-this-{os.getpid()}-text"      # replaces the pattern for other MLX jobs
+import pytest
 
+from fakes import fake_mac
 
-def check(name, cond, extra=""):
-    print(("PASS " if cond else "FAIL ") + name + (f"  {extra}" if extra and not cond else ""))
-    if not cond:
-        fails.append(name)
+GUARD = "scripts/run_guarded.py"
 
 
-def fake_bin(d, free_pages, footprint_gb):
-    d.mkdir(exist_ok=True)
-    (d / "vm_stat").write_text(f"#!/bin/sh\necho 'Mach Virtual Memory Statistics: (page size of 16384 bytes)'\n"
-                               f"echo 'Pages free: {free_pages}.'\necho 'Pages inactive: 0.'\necho 'Pages speculative: 0.'\n")
-    (d / "footprint").write_text(f"#!/bin/sh\necho 'phys_footprint: {footprint_gb} GB'\n")
-    for f in ("vm_stat", "footprint"):
-        (d / f).chmod(0o755)
-    return d
+@pytest.fixture
+def guard(tmp_path):
+    """start(name, command, options, mac) -> Popen; and run(...) -> (exit code, guard record)."""
+    class Guard:
+        logs = tmp_path / "logs"
+
+        def start(self, name, command, *options, **mac):
+            return subprocess.Popen(
+                [sys.executable, GUARD, "--name", name, "--log-dir", str(self.logs), "--lock-file", str(tmp_path / "lock"),
+                 "--interval", "0.1", "--mlx-pattern", "no-such-process-anywhere", *options, "--", *command],
+                env=fake_mac(tmp_path / f"bin_{name}", **mac), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+        def run(self, name, command, *options, **mac):
+            code = self.start(name, command, *options, **mac).wait(timeout=30)
+            return code, json.loads((self.logs / f"{name}.guard.json").read_text())
+
+    return Guard()
 
 
-def guard(tmp, name, bin_dir, *args, cmd=("echo", "hello")):
-    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
-    p = subprocess.run([sys.executable, G, "--name", name, "--log-dir", str(tmp / "logs"), "--interval", "0.2", "--mlx-pattern", NOMATCH, *args, "--", *cmd],
-                       capture_output=True, text=True, env=env)
-    rec = tmp / "logs" / f"{name}.guard.json"
-    return p.returncode, (json.load(open(rec)) if rec.exists() else None)
+def alive(pid):
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(state) and not state.startswith("Z")
 
 
-def main():
-    tmp = pathlib.Path(tempfile.mkdtemp(prefix="guard_test_"))
-    ok_bin = fake_bin(tmp / "ok", 1_000_000, 2)             # about 16 GB free, job footprint 2 GB
-    rc, rec = guard(tmp, "job", ok_bin)
-    check("normal job exits 0", rc == 0 and rec and rec["exit_code"] == 0)
-    check("guard record has the log tail", rec and rec["log_tail"] == ["hello"], str(rec and rec.get("log_tail")))
-    rc, rec = guard(tmp, "job", ok_bin)
-    kept = [p.name for p in (tmp / "logs").glob("job.2*")]
-    check("second attempt keeps the first attempt's log and record", len(kept) == 2 and rc == 0, str(kept))
-    (tmp / "CONTROL").write_text("pause\n")
-    rc, rec = guard(tmp, "paused", ok_bin, "--control-file", str(tmp / "CONTROL"))
-    check("pause file refuses (10)", rc == 10 and "pause" in rec["refused"])
-    (tmp / "CONTROL").write_text("run\n")
-    rc, rec = guard(tmp, "notpaused", ok_bin, "--control-file", str(tmp / "CONTROL"))
-    check("'run' in the control file does not block", rc == 0)
-    low = fake_bin(tmp / "low", 100_000, 1)                  # about 1.6 GB free
-    rc, rec = guard(tmp, "low", low)
-    check("too little free memory refuses (3)", rc == 3 and "available" in rec["refused"])
-    other = subprocess.Popen(["sh", "-c", "sleep 30; :", MARK])   # trailing ":" stops macOS sh exec-ing sleep (which would drop MARK)
+def wait_for(condition, seconds=10):
+    end = time.time() + seconds
+    while not condition() and time.time() < end:
+        time.sleep(0.05)
+    return condition()
+
+
+def test_records_a_normal_job(guard):
+    code, rec = guard.run("job", ["echo", "hello"])
+    assert code == rec["exit_code"] == 0
+    assert rec["log_tail"] == ["hello"] and rec["killed"] is None
+
+
+def test_passes_on_the_exit_code_of_the_job(guard):
+    assert guard.run("job", ["sh", "-c", "exit 7"])[0] == 7
+
+
+def test_keeps_earlier_logs_with_the_same_name(guard):
+    guard.run("job", ["echo", "first"])
+    guard.run("job", ["echo", "second"])
+    logs = {p.read_text().strip() for p in guard.logs.glob("job*.log")}
+    assert logs == {"first", "second"}
+
+
+@pytest.mark.parametrize("text, code", [("pause\n", 10), ("run\n", 0)])
+def test_control_file(guard, tmp_path, text, code):
+    (tmp_path / "CONTROL").write_text(text)
+    assert guard.run("job", ["true"], "--control-file", str(tmp_path / "CONTROL"))[0] == code
+
+
+def test_refuses_with_too_little_free_memory(guard):
+    code, rec = guard.run("job", ["true"], free_gb=1.6)
+    assert code == 3 and "available" in rec["refused"]
+
+
+def test_refuses_beside_a_named_process(guard):
+    marker = f"guard-test-{os.getpid()}"
+    other = subprocess.Popen(["sh", "-c", "sleep 30; :", marker])     # the ":" stops sh from replacing itself with sleep
     try:
-        rc, rec = guard(tmp, "blocked", ok_bin, "--block-on", MARK)
-        check("--block-on a running process refuses (3)", rc == 3 and "another MLX job" in rec["refused"])
+        code, rec = guard.run("job", ["true"], "--block-on", marker)
     finally:
         other.kill()
-    big = fake_bin(tmp / "big", 1_000_000, 20)               # footprint 20 GB over a 13.4 GB threshold
-    t0 = time.time()
-    rc, rec = guard(tmp, "kill", big, cmd=("sleep", "30"))
-    check("footprint over the threshold kills the job (9)", rc == 9 and rec["killed"] and time.time() - t0 < 15, str(rec))
-    print("\nFAILED: " + ", ".join(fails) if fails else "\nall checks passed")
-    return 1 if fails else 0
+    assert code == 3 and "another MLX job" in rec["refused"]
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def test_refuses_beside_another_guarded_job(guard):
+    first = guard.start("first", ["sleep", "30"])
+    assert wait_for(lambda: (guard.logs / "first.log").exists())
+    try:
+        code, rec = guard.run("second", ["true"])
+    finally:
+        first.terminate()
+        first.wait()
+    assert code == 3 and "another guarded job" in rec["refused"]
+    assert guard.run("third", ["true"])[0] == 0                       # the lock went with the first job
+
+
+def test_kills_a_job_over_the_limit(guard):
+    code, rec = guard.run("job", ["sleep", "30"], footprint="phys_footprint: 20 GB")
+    assert code == 9 and "footprint" in rec["killed"] and rec["peak_footprint_gb"] > 20
+
+
+def test_kills_a_job_it_cannot_measure(guard):
+    code, rec = guard.run("job", ["sleep", "30"], "--blind-s", "0.5", footprint="error: no such process")
+    assert code == 9 and "could not be read" in rec["killed"]
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_stopping_the_watchdog_stops_the_job_and_its_children(guard, tmp_path, sig):
+    pids = tmp_path / "pids"
+    p = guard.start("job", ["sh", "-c", f"sleep 60 & echo $$ $! > {pids}; wait"])
+    assert wait_for(lambda: pids.exists() and len(pids.read_text().split()) == 2)
+    p.send_signal(sig)
+    assert p.wait(timeout=10) == 128 + sig
+    assert wait_for(lambda: not any(alive(pid) for pid in pids.read_text().split()))

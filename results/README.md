@@ -1,6 +1,6 @@
 # Results
 
-These are the raw outputs behind [FINDINGS.md](../FINDINGS.md) and [report/report.html](../report/report.html). Both of those pages are rebuilt from this folder by `report/build_findings.py` and `report/build_report.py`. Local file paths have been replaced by Hugging Face repo ids.
+The raw outputs behind [FINDINGS.md](../FINDINGS.md) and [report/report.html](../report/report.html). Both of those pages are rebuilt from this folder by the scripts in `report/`. Local file paths have been replaced by Hugging Face repo ids.
 
 ## Folders
 

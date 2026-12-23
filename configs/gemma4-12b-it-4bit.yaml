@@ -1,4 +1,4 @@
-# Gemma 4 12B instruct, 4-bit: about 8.8 GB peak while training; start with 12 GB or more free.
+# Gemma 4 12B instruct, 4-bit: up to 8.9 GB while training; start with 13 GB free.
 # mask_from_generation_prompt (in recipe.yaml) is REQUIRED here: without it the loss is NaN from step 1.
 base: recipe.yaml
 name: gemma4_12b_it_4bit

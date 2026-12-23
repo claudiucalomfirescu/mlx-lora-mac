@@ -1,99 +1,65 @@
 """Real-model task for the shard runner: greedy replies to a list of prompts with an mlx-lm chat model.
-
-Config section (see runner/mlx_generate.yaml):
-  mlx_task:
-    model_config: configs/gemma4-e4b-it-8bit.yaml   # model, revision, chat_template_kwargs, memory limits (the repo's configs)
-    model_path: ~/Models/mlx/gemma-4-e4b-it-8bit     # optional: use a model folder you already have
-    prompts_file: data/source/eval_items.json        # JSON; each key in prompt_keys holds a list of {"id", "prompt"}
-    prompt_keys: [gen_heldout, gen_unrelated]
-    max_prompts: 12                                  # optional
-    shard_size: 4
-    max_tokens: 40
-    canary_reference: path/to/rows.jsonl             # optional: rows of an earlier run; first canary_n are regenerated
-  --dry-run (or no mlx installed) uses a deterministic stub, so shards() and the runner logic can be tested anywhere.
-"""
-import hashlib, json, pathlib, sys
+Settings are in the `mlx_task:` block of runner/mlx_generate.yaml. With --dry-run a stub replaces the model."""
+import hashlib
+import pathlib
+import sys
+from types import SimpleNamespace
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "scripts")]
+sys.path.insert(0, str(ROOT / "scripts"))
+import common
+from run_guarded import available_gb
 
 
 def _prompts(cfg):
     t = cfg["mlx_task"]
-    d = json.load(open(ROOT / t["prompts_file"]))
-    rows = [r for k in t["prompt_keys"] for r in d[k]]
-    return rows[: t["max_prompts"]] if t.get("max_prompts") else rows
+    groups = common.read_json(ROOT / t["prompts_file"])
+    rows = [r for key in t["prompt_keys"] for r in groups[key]][:t.get("max_prompts")]
+    return {r["id"]: r["prompt"] for r in rows}
 
 
 def shards(cfg):
-    size = cfg["mlx_task"]["shard_size"]
-    ids = [r["id"] for r in _prompts(cfg)]
+    size, ids = cfg["mlx_task"]["shard_size"], list(_prompts(cfg))
     return [{"id": f"s{i // size:03d}", "keys": ids[i:i + size]} for i in range(0, len(ids), size)]
-
-
-class _State:
-    pass
 
 
 def setup(cfg, dry_run):
     t = cfg["mlx_task"]
-    st = _State()
-    st.cfg, st.t, st.dry = cfg, t, dry_run
-    st.prompts = {r["id"]: r["prompt"] for r in _prompts(cfg)}
-    if dry_run:
-        return st
-    import mlx.core as mx
-    from mlx_lm import load, generate
-    from mlx_lm.sample_utils import make_sampler
-    import common
-    mcfg = common.load_cfg(ROOT / t["model_config"])
-    path = str(pathlib.Path(t["model_path"]).expanduser()) if t.get("model_path") else mcfg["model_path"]
-    common.set_mlx_limits(mcfg)
-    common.install_template_defaults(mcfg)
-    st.mx, st.generate, st.common, st.mcfg = mx, generate, common, mcfg
-    st.model, st.tok = load(path)
-    st.sampler = make_sampler(temp=0.0)
-    return st
+    state = SimpleNamespace(prompts=_prompts(cfg), max_tokens=t["max_tokens"], model=None)
+    if not dry_run:
+        from mlx_lm import load
+        model_cfg = common.load_cfg(ROOT / t["model_config"])
+        common.set_mlx_limits(model_cfg)
+        common.install_template_defaults(model_cfg)
+        state.model, state.tok = load(str(pathlib.Path(t.get("model_path") or model_cfg["model_path"]).expanduser()))
+    return state
 
 
-def _reply(st, key):
-    prompt = st.prompts[key]
-    if st.dry:
-        return f"stub {int(hashlib.sha256(key.encode()).hexdigest(), 16) % 100000}", 0
-    c = st.common
-    ids = c.encode(st.tok, c.render(st.tok, [{"role": "user", "content": prompt}], st.mcfg))
-    out = st.generate(st.model, st.tok, ids, max_tokens=st.t["max_tokens"], sampler=st.sampler, verbose=False)
-    return out, len(c.encode(st.tok, out))
+def process(state, shard_id, key):
+    prompt = state.prompts[key]
+    digest = hashlib.sha256(prompt.encode()).hexdigest()
+    if state.model is None:
+        reply, n_tokens = f"stub {digest[:8]}", 0
+    else:
+        from mlx_lm import generate
+        ids = common.encode(state.tok, common.render(state.tok, [{"role": "user", "content": prompt}]))
+        reply = generate(state.model, state.tok, ids, max_tokens=state.max_tokens)
+        n_tokens = len(common.encode(state.tok, reply))
+    return {"shard": shard_id, "prompt_sha256": digest, "reply": reply, "gen_tokens": n_tokens}
 
 
-def process(st, shard_id, key):
-    reply, n = _reply(st, key)
-    return {"shard": shard_id, "prompt_sha256": hashlib.sha256(st.prompts[key].encode()).hexdigest(), "reply": reply,
-            "gen_tokens": n}
+def peak_gb(state):
+    if state.model is not None:
+        import mlx.core as mx
+        return round(mx.get_peak_memory() / 1e9, 2)
 
 
-def canary(st, cfg):
-    ref = cfg["mlx_task"].get("canary_reference")
-    if not ref or not pathlib.Path(ref).exists():
-        return 0, []
-    rows = [json.loads(l) for l in open(ref) if l.strip()][: cfg["mlx_task"].get("canary_n", 3)]
-    bad = [{"key": r["key"], "stored": r["reply"], "now": _reply(st, r["key"])[0]} for r in rows
-           if _reply(st, r["key"])[0] != r["reply"]]
-    return len(rows), bad
+def reset_peak(state):
+    if state.model is not None:
+        import mlx.core as mx
+        mx.reset_peak_memory()
 
 
-def peak_gb(st):
-    return None if st.dry else round(st.mx.get_peak_memory() / 1e9, 2)
-
-
-def reset_peak(st):
-    if not st.dry:
-        st.mx.reset_peak_memory()
-
-
-def free_gb(st):
-    from run_guarded import available_gb
-    try:
+def free_gb(state):
+    if state.model is not None:
         return round(available_gb(), 2)
-    except Exception:
-        return None

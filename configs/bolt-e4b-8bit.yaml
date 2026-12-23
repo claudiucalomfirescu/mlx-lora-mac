@@ -1,3 +1,4 @@
+# NVIDIA Nemotron 3.5 Bolt E4B, 8-bit: up to 9.8 GB while training; start with 14 GB free.
 base: recipe.yaml
 name: bolt_e4b_8bit
 model: rapid-mlx/NVIDIA-Nemotron-3.5-Bolt-E4B-MLX-8bit

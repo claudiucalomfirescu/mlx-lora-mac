@@ -1,316 +1,316 @@
 #!/usr/bin/env python3
-"""Generic resumable shard runner: run a long job as many small shards that survive a stop, a kill or a reboot.
+"""Run a long job as many small shards that survive a stop, a kill or a reboot.
 
-You supply a task module (a few functions, see below); this file supplies everything that makes a long run safe:
+You supply a task module; this file makes the run safe:
+  * Every row is flushed to <out>/shards/<id>.part.jsonl as it is made. A finished shard is fsynced and renamed to
+    <id>.jsonl, with its SHA-256 and timing in <id>.done.json and a line in <out>/LEDGER.jsonl.
+  * A restart verifies finished shards, skips them, and continues a partial one after its last whole line. Bad files are
+    renamed *.quarantined.<time>, never deleted.
+  * Canary: at every restart a few stored rows are made again and must come out identical. If they don't, the model, a
+    library or the prompts changed, and the run stops.
+  * Between shards it reads a pause file, looks for competing processes, and exits after N shards or when memory grows,
+    so that the launcher (runner/run_sharded.sh) can start a fresh process.
+  * MANIFEST.json freezes the design. A changed config can't silently mix with finished shards.
 
-  * every row is appended and flushed to <out>/shards/<id>.part.jsonl as it is made
-  * a finished shard is fsynced, renamed atomically to <id>.jsonl, and gets <id>.done.json (rows, sha256, timing, memory)
-    plus one line in <out>/LEDGER.jsonl
-  * a restart verifies finished shards, skips them, and resumes a partial shard from its first missing key; a torn last
-    line (kill mid-write) is cut off. Bad files are renamed *.quarantined.<time>, never deleted
-  * optional canary: stored rows are regenerated at every start and must match, or the run stops (model, library or
-    prompt changed between sessions)
-  * pause file (CONTROL) and competing-process check between shards, state file, process recycling after N shards or
-    when peak memory grows, a design manifest that stops a run whose settings changed
+Task module (`task:` in the config, importable from the repository root or --task-path):
+    shards(cfg)                   -> [{"id": str, "keys": [str, ...]}, ...]    in running order
+    setup(cfg, dry_run)           -> state                                     load the model once, here
+    process(state, shard_id, key) -> dict                                      one row, the same every time it is made
+  optional: peak_gb(state), reset_peak(state), free_gb(state)                  memory figures for the ledger
 
-Task module (named by `task:` in the config; importable from the repo root or `--task-path`):
-    shards(cfg)                  -> [{"id": str, "keys": [str, ...]}, ...]   ordered; keys unique within a shard
-    setup(cfg, dry_run)          -> state         load the model ONCE here (dry_run: use a stub, no GPU)
-    process(state, shard_id, key)-> dict          one JSON-serialisable row; the runner adds "key"
-  optional:
-    canary(state, cfg)           -> (checked, mismatches)
-    peak_gb(state) / reset_peak(state) / free_gb(state)
+Config: task, out_dir, design, and optionally control_file, state_file, pause_if_processes, recycle_after_shards (10),
+growth_limit_gb (1.5), pause_between_shards_s (0), canary_rows (3; 0 switches it off), canary_reference (rows of another
+run to compare with; by default this run's first finished shard).
 
-Exit codes: 0 all done | 10 paused or GPU busy | 11 --max-shards reached, more to do | 12 recycle (memory growth)
-            20 canary mismatch | 30 config, data or design problem.
-`runner/run_sharded.sh` loops on these codes under the memory watchdog.
-
-Usage: python runner/shard_runner.py CONFIG [--list] [--max-shards N] [--only ID,ID] [--dry-run] [--out-dir DIR]
-       [--control-file FILE] [--no-canary] [--accept-design-change] [--task-path DIR] [--kill-after-rows N]
+Exit codes: 0 done | 10 paused | 11 shard limit reached, more to do | 12 memory grew, restart me
+          | 20 canary mismatch | 30 config, data or design problem
 """
-import argparse, datetime, hashlib, importlib, json, os, pathlib, subprocess, sys, time
+import argparse
+import hashlib
+import importlib
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-EXIT_OK, EXIT_PAUSED, EXIT_MORE, EXIT_RECYCLE, EXIT_CANARY, EXIT_BAD = 0, 10, 11, 12, 20, 30
-FREE_SAMPLE_EVERY = 25      # rows between free-memory samples
-RUNNER_VERSION = "1"
+DONE, PAUSED, MORE, RECYCLE, CANARY, BAD = 0, 10, 11, 12, 20, 30
+FREE_MEMORY_EVERY = 25      # rows between free-memory samples
 
 
 def now():
-    return datetime.datetime.now().isoformat(timespec="seconds")
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def log(msg):
     print(f"[{now()}] {msg}", flush=True)
 
 
-def die(code, msg):
+def stop(code, msg):
     log("STOP: " + msg)
     sys.exit(code)
 
 
-def rp(p):
-    p = pathlib.Path(os.path.expanduser(str(p)))
-    return p if p.is_absolute() else ROOT / p
+def from_root(path):
+    return ROOT / pathlib.Path(path).expanduser()       # an absolute path stays as it is
 
 
-def sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def sha256(data):
+    return hashlib.sha256(data if isinstance(data, bytes) else data.encode()).hexdigest()
 
 
-def sha256_text(t):
-    return hashlib.sha256(t.encode()).hexdigest()
+def write_json(path, obj):
+    """Write to a temporary file, then rename: a kill never leaves half a file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=1))
+    os.replace(tmp, path)
 
 
-def read_jsonl(path):
-    with open(path) as fh:
-        return [json.loads(l) for l in fh if l.strip()]
+def append_line(path, obj):
+    with open(path, "a") as f:
+        f.write(json.dumps(obj) + "\n")
 
 
-# ---------------------------------------------------------------- shard files
-def paths(out, sid):
-    d = out / "shards"
-    return d / f"{sid}.part.jsonl", d / f"{sid}.jsonl", d / f"{sid}.done.json"
+# ---------- shard files ----------
 
+class Shard:
+    def __init__(self, folder, spec):
+        self.id, self.keys = spec["id"], spec["keys"]
+        self.part, self.final, self.done = (folder / f"{self.id}{ext}" for ext in (".part.jsonl", ".jsonl", ".done.json"))
 
-def quarantine(p, why):
-    q = p.with_name(p.name + f".quarantined.{time.strftime('%Y%m%dT%H%M%S')}")
-    os.replace(p, q)
-    log(f"quarantined {p.name}: {why}")
-    return q
+    def rows(self):
+        return [json.loads(line) for line in self.final.read_text().splitlines()]
 
+    def state(self):
+        """'done' (verified), 'partial' or 'new'. A finished file that fails verification is set aside."""
+        if self.final.exists():
+            if self._verified():
+                return "done"
+            quarantine(self.final, "failed verification")
+            if self.done.exists():
+                quarantine(self.done, "failed verification")
+        return "partial" if self.part.exists() else "new"
 
-def shard_state(out, sh):
-    """'done' (verified), 'partial' (resumable) or 'new'. Bad files are renamed, never deleted."""
-    part, final, done = paths(out, sh["id"])
-    n = len(sh["keys"])
-    if final.exists():
-        ok = False
+    def _verified(self):
         try:
-            rows = read_jsonl(final)
-            ok = len(rows) == n and {r["key"] for r in rows} == set(sh["keys"])
-            if ok and done.exists():
-                ok = json.load(open(done)).get("sha256") == sha256_file(final)
-            elif ok:                       # crash between rename and done.json: recover the sidecar
-                json.dump({"rows": n, "sha256": sha256_file(final), "recovered": True, "ended": now()}, open(done, "w"))
-        except Exception:
-            ok = False
-        if ok:
-            return "done"
-        quarantine(final, "failed verification")
-        if done.exists():
-            quarantine(done, "failed verification")
-    return "partial" if part.exists() else "new"
+            if [r["key"] for r in self.rows()] != self.keys:
+                return False
+            digest = sha256(self.final.read_bytes())
+            if self.done.exists():
+                return json.loads(self.done.read_text())["sha256"] == digest
+        except (ValueError, KeyError, TypeError):
+            return False
+        # Killed between the rename and the sidecar: the rows are complete, so write the sidecar now.
+        write_json(self.done, {"shard": self.id, "rows": len(self.keys), "sha256": digest, "recovered": True, "ended": now()})
+        return True
 
-
-def load_part(part):
-    """Rows of a partial shard. A torn last line is cut off; the original bytes are kept as .bad.<time>."""
-    rows, good = [], 0
-    raw = part.read_bytes()
-    for line in raw.splitlines(keepends=True):
-        try:
-            rows.append(json.loads(line))
+    def resume(self):
+        """Number of rows already in the partial file. A torn last line is cut off; the original is kept as .bad.<time>."""
+        if not self.part.exists():
+            return 0
+        raw, keys, good = self.part.read_bytes(), [], 0
+        for line in raw.splitlines(keepends=True):
+            try:
+                key = json.loads(line)["key"]
+            except (ValueError, KeyError, TypeError):
+                break
+            if not line.endswith(b"\n"):            # whole row, but killed before its newline: make it again
+                break
+            keys.append(key)
             good += len(line)
-        except Exception:
-            break
-    if good != len(raw):
-        bad = part.with_name(part.name + f".bad.{time.strftime('%Y%m%dT%H%M%S')}")
-        bad.write_bytes(raw)
-        part.write_bytes(raw[:good])
-        log(f"{part.name}: torn last line cut off (copy kept as {bad.name})")
-    return rows
+        if keys != self.keys[:len(keys)]:
+            quarantine(self.part, "its rows are not the first rows of this shard")
+            return 0
+        if good != len(raw):
+            copy = self.part.with_name(f"{self.part.name}.bad.{time.strftime('%Y%m%dT%H%M%S')}")
+            copy.write_bytes(raw)
+            os.truncate(self.part, good)
+            log(f"{self.part.name}: torn last line cut off (copy kept as {copy.name})")
+        return len(keys)
 
 
-# ---------------------------------------------------------------- control
-def pause_reason(cfg, control_file):
-    cf = rp(control_file) if control_file else None
-    if cf and cf.exists() and cf.read_text().strip().startswith("pause"):
-        return "control file says pause"
-    pat = cfg.get("pause_if_processes")
-    if pat:
-        try:
-            pids = subprocess.run(["pgrep", "-f", pat], capture_output=True, text=True).stdout.split()
-        except FileNotFoundError:
-            pids = []
-        pids = [p for p in pids if int(p) not in (os.getpid(), os.getppid())]
-        if pids:
-            return f"competing job running (pids {','.join(pids)})"
-    return None
+def quarantine(path, why):
+    path.rename(path.with_name(f"{path.name}.quarantined.{time.strftime('%Y%m%dT%H%M%S')}"))
+    log(f"quarantined {path.name}: {why}")
 
 
-def write_state(cfg, text):
-    sf = cfg.get("state_file")
-    if sf:
-        try:
-            rp(sf).write_text(text + "\n")
-        except Exception:
-            pass
+# ---------- the run ----------
+
+class Run:
+    def __init__(self, cfg, task, out, args):
+        self.cfg, self.task, self.out, self.args = cfg, task, out, args
+        self.model = None           # what task.setup returns
+        self.rows_written = 0
+
+    def measure(self, name):
+        """An optional memory function of the task; None if it has none."""
+        f = getattr(self.task, name, None)
+        return f(self.model) if f else None
+
+    def note(self, text):
+        if self.cfg.get("state_file"):
+            path = from_root(self.cfg["state_file"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{text} {now()}\n")
+
+    def pause_reason(self):
+        control = self.args.control_file or self.cfg.get("control_file")
+        if control and from_root(control).exists() and from_root(control).read_text().strip().startswith("pause"):
+            return "control file says pause"
+        if pattern := self.cfg.get("pause_if_processes"):
+            pids = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True).stdout.split()
+            if pids := [p for p in pids if int(p) not in (os.getpid(), os.getppid())]:
+                return f"competing job running (pids {', '.join(pids)})"
+        return None
+
+    def make_row(self, shard_id, key):
+        return {"key": key, **self.task.process(self.model, shard_id, key)}
+
+    def run_shard(self, shard):
+        resumed = shard.resume()
+        started, start, min_free = now(), time.time(), None
+        self.measure("reset_peak")
+        with open(shard.part, "a", encoding="utf-8") as f:
+            for i, key in enumerate(shard.keys[resumed:], 1):
+                f.write(json.dumps(self.make_row(shard.id, key), ensure_ascii=False) + "\n")
+                f.flush()
+                self.rows_written += 1
+                if i % FREE_MEMORY_EVERY == 0 and (free := self.measure("free_gb")) is not None:
+                    min_free = free if min_free is None else min(min_free, free)
+                if self.rows_written == self.args.kill_after_rows:
+                    os._exit(99)                    # a hard kill, for the tests: no cleanup at all
+            os.fsync(f.fileno())
+        os.replace(shard.part, shard.final)
+        record = {"shard": shard.id, "rows": len(shard.keys), "resumed_rows": resumed, "sha256": sha256(shard.final.read_bytes()),
+                  "wall_s": round(time.time() - start, 2), "peak_gb": self.measure("peak_gb"), "min_free_gb": min_free,
+                  "started": started, "ended": now(), "pid": os.getpid()}
+        write_json(shard.done, record)
+        append_line(self.out / "LEDGER.jsonl", record)
+        log(f"shard {shard.id} done: {record['rows']} rows, {record['wall_s']} s, peak {record['peak_gb']} GB")
+        return record
+
+    def check_canary(self, all_shards, finished):
+        """Make a few stored rows again; stop the run if any differs."""
+        count, reference = self.cfg.get("canary_rows", 3), self.cfg.get("canary_reference")
+        if self.args.no_canary or not count:
+            return
+        if reference:
+            rows = [json.loads(line) for line in from_root(reference).read_text().splitlines()][:count]
+            shard_of = {key: s.id for s in reversed(all_shards) for key in s.keys}
+            stored = [(shard_of.get(r["key"]), r) for r in rows]
+            if any(shard_id is None for shard_id, _ in stored):
+                stop(BAD, f"canary_reference {reference} has keys that are not in this run")
+        elif finished:
+            stored = [(finished[0].id, r) for r in finished[0].rows()[:count]]
+        else:
+            log("canary: nothing stored yet")
+            return
+        # Compare as JSON, as the rows are stored.
+        again = [json.loads(json.dumps(self.make_row(shard_id, r["key"]))) for shard_id, r in stored]
+        bad = [{"stored": r, "now": new} for (_, r), new in zip(stored, again) if r != new]
+        if bad:
+            append_line(self.out / "CANARY.log", {"time": now(), "checked": len(stored), "differ": bad})
+            stop(CANARY, f"canary: {len(bad)} of {len(stored)} stored rows come out differently now, so the model, a library "
+                         "or the prompts changed. Details in CANARY.log")
+        log(f"canary: {len(stored)} stored rows made again, all identical")
 
 
-def opt(task, name, state, default=None):
-    f = getattr(task, name, None)
-    return f(state) if f else default
+def check_design(out, design, accept):
+    """Freeze the design at the first run; later runs must match it."""
+    path = out / "MANIFEST.json"
+    if not path.exists():
+        write_json(path, {"created": now(), "design": design, "earlier_designs": []})
+        return
+    manifest = json.loads(path.read_text())
+    old = manifest["design"]
+    changed = {k: [old.get(k), design[k]] for k in design if old.get(k) != design[k]}
+    if not changed:
+        return
+    if not accept:
+        stop(BAD, f"the design differs from {path}: {changed}. Use a new out_dir, or --accept-design-change")
+    manifest.setdefault("earlier_designs", []).append({"until": now(), "design": old})
+    write_json(path, {**manifest, "design": design})
+    log(f"design change accepted: {changed}")
 
 
-# ---------------------------------------------------------------- one shard
-def run_shard(sh, ctx):
-    out, task, state, args = ctx["out"], ctx["task"], ctx["state"], ctx["args"]
-    part, final, done = paths(out, sh["id"])
-    part.parent.mkdir(parents=True, exist_ok=True)
-    keys = sh["keys"]
-    have = {}
-    if part.exists():
-        have = {r["key"]: r for r in load_part(part)}
-        if set(have) - set(keys):
-            quarantine(part, "holds keys that are not in this shard")
-            have = {}
-    resumed = len(have)
-    t0, started, min_free, since = time.time(), now(), None, 0
-    opt(task, "reset_peak", state)
-    fh = open(part, "a", encoding="utf-8")
-    for key in keys:
-        if key in have:
-            continue
-        row = {"key": key, **task.process(state, sh["id"], key)}
-        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-        fh.flush()                                    # every row reaches the OS; fsync when the shard closes
-        have[key] = row
-        ctx["written"] += 1
-        since += 1
-        if since >= FREE_SAMPLE_EVERY:
-            since = 0
-            fr = opt(task, "free_gb", state)
-            if fr is not None:
-                min_free = fr if min_free is None else min(min_free, fr)
-        if args.kill_after_rows and ctx["written"] >= args.kill_after_rows:
-            os._exit(99)                              # simulated hard kill (tests only): no cleanup at all
-    fh.flush()
-    os.fsync(fh.fileno())
-    fh.close()
-    if len(have) != len(keys):
-        die(EXIT_BAD, f"shard {sh['id']}: {len(have)} rows, expected {len(keys)}")
-    os.replace(part, final)
-    rec = {"shard": sh["id"], "rows": len(keys), "resumed_rows": resumed, "sha256": sha256_file(final),
-           "wall_s": round(time.time() - t0, 2), "peak_gb": opt(task, "peak_gb", state), "min_free_gb": min_free,
-           "started": started, "ended": now(), "pid": os.getpid(), "rc": 0}
-    json.dump(rec, open(done, "w"), indent=1)
-    with open(out / "LEDGER.jsonl", "a") as lf:
-        lf.write(json.dumps(rec) + "\n")
-    return rec
-
-
-# ---------------------------------------------------------------- main
-def main():
-    ap = argparse.ArgumentParser()
+def parse_args():
+    ap = argparse.ArgumentParser(description="Run a long job as resumable shards.")
     ap.add_argument("config")
-    ap.add_argument("--list", action="store_true")
-    ap.add_argument("--max-shards", type=int)
-    ap.add_argument("--only")
-    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--list", action="store_true", help="show what is left to do, and stop")
+    ap.add_argument("--max-shards", type=int, help="exit (11) after this many shards; overrides recycle_after_shards")
+    ap.add_argument("--only", help="run only these shard ids, comma-separated")
+    ap.add_argument("--dry-run", action="store_true", help="passed to the task's setup: use a stub instead of the model")
     ap.add_argument("--out-dir")
     ap.add_argument("--control-file")
+    ap.add_argument("--task-path", help="extra folder to import the task module from")
     ap.add_argument("--no-canary", action="store_true")
     ap.add_argument("--accept-design-change", action="store_true")
-    ap.add_argument("--task-path")
-    ap.add_argument("--kill-after-rows", type=int)
-    args = ap.parse_args()
+    ap.add_argument("--kill-after-rows", type=int, help=argparse.SUPPRESS)
+    return ap.parse_args()
 
-    cfg = yaml.safe_load(open(args.config))
-    sys.path[:0] = [str(rp(args.task_path or ".")), str(ROOT)]
+
+def main():
+    args = parse_args()
+    cfg = yaml.safe_load(pathlib.Path(args.config).read_text())
+    sys.path[:0] = [str(ROOT)] + ([str(from_root(args.task_path))] if args.task_path else [])
     task = importlib.import_module(cfg["task"])
-    out = rp(args.out_dir or cfg["out_dir"])
-    control_file = args.control_file or cfg.get("control_file")
+    out = from_root(args.out_dir or cfg["out_dir"])
+    folder = out / "shards"
+    folder.mkdir(parents=True, exist_ok=True)
 
-    shards = task.shards(cfg)
-    ids = [s["id"] for s in shards]
+    shards = [Shard(folder, spec) for spec in task.shards(cfg)]
+    ids = [s.id for s in shards]
     if len(set(ids)) != len(ids):
-        die(EXIT_BAD, "shard ids are not unique")
-    for s in shards:
-        if len(set(s["keys"])) != len(s["keys"]) or not s["keys"]:
-            die(EXIT_BAD, f"shard {s['id']}: keys must be non-empty and unique")
+        stop(BAD, "shard ids are not unique")
+    if bad := [s.id for s in shards if not s.keys or len(set(s.keys)) != len(s.keys)]:
+        stop(BAD, f"keys must be non-empty and unique within a shard: {bad[:5]}")
+    check_design(out, {"design": cfg.get("design", {}), "shard_ids_sha256": sha256("\n".join(ids)),
+                       "keys_sha256": sha256("\n".join(k for s in shards for k in s.keys)),
+                       "task_sha256": sha256(pathlib.Path(task.__file__).read_bytes())}, args.accept_design_change)
+
+    selected = shards
     if args.only:
-        keep = set(args.only.split(","))
-        shards = [s for s in shards if s["id"] in keep]
-
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "shards").mkdir(exist_ok=True)
-    task_file = pathlib.Path(task.__file__)
-    design = {"design": cfg.get("design", {}), "shard_ids_sha256": sha256_text("\n".join(ids)),
-              "keys_sha256": sha256_text("\n".join(k for s in shards for k in s["keys"])) if not args.only else None,
-              "task_sha256": sha256_file(task_file)}
-    mp = out / "MANIFEST.json"
-    if mp.exists():
-        old = json.load(open(mp))["design"]
-        diffs = {k: (old.get(k), design.get(k)) for k in design if old.get(k) != design.get(k) and design.get(k) is not None}
-        if diffs and not args.accept_design_change:
-            die(EXIT_BAD, f"design differs from this output folder's manifest: {diffs}")
-    else:
-        json.dump({"created": now(), "design": design, "runner_version": RUNNER_VERSION,
-                   "runner_sha256": sha256_file(pathlib.Path(__file__)), "config": str(args.config)}, open(mp, "w"), indent=1)
-
-    states = {s["id"]: shard_state(out, s) for s in shards}
-    todo = [s for s in shards if states[s["id"]] != "done"]
-    log(f"plan: {len(shards)} shards, {len(shards) - len(todo)} done, {len(todo)} to do "
-        f"({sum(len(s['keys']) for s in todo)} rows)")
+        wanted = args.only.split(",")
+        if unknown := set(wanted) - set(ids):
+            stop(BAD, f"--only names unknown shards: {sorted(unknown)}")
+        selected = [s for s in shards if s.id in wanted]
+    states = {s.id: s.state() for s in selected}
+    todo = [s for s in selected if states[s.id] != "done"]
+    log(f"plan: {len(selected)} shards, {len(selected) - len(todo)} done, {len(todo)} to do ({sum(len(s.keys) for s in todo)} rows)")
     if args.list:
-        for s in todo[:20]:
-            print(s["id"], states[s["id"]], len(s["keys"]))
-        return EXIT_OK
-    if not todo:
-        log("complete")
-        write_state(cfg, f"complete {now()}")
-        return EXIT_OK
-    why = pause_reason(cfg, control_file)
-    if why:
-        write_state(cfg, f"paused {now()} ({why})")
-        log("not starting: " + why)
-        return EXIT_PAUSED
+        for s in todo:
+            print(s.id, states[s.id], len(s.keys))
+        return DONE
 
-    state = task.setup(cfg, args.dry_run)
-    ctx = {"out": out, "task": task, "state": state, "args": args, "written": 0}
-    with open(out / "PROCESS_LOG.jsonl", "a") as pf:
-        pf.write(json.dumps({"time": now(), "pid": os.getpid(), "runner_sha256": sha256_file(pathlib.Path(__file__)),
-                             "dry_run": args.dry_run, "todo": len(todo)}) + "\n")
-    if hasattr(task, "canary") and not args.no_canary:
-        checked, bad = task.canary(state, cfg)
-        if bad:
-            (out / "CANARY.log").open("a").write(f"{now()} {len(bad)} of {checked} differ: {json.dumps(bad)[:2000]}\n")
-            die(EXIT_CANARY, f"canary: {len(bad)} of {checked} regenerated rows differ from the stored ones; the model, "
-                             "library or prompt changed. Details in CANARY.log")
-        log(f"canary ok: {checked} of {checked} rows identical" if checked else "canary skipped: the task gave no reference rows")
-
-    max_shards = args.max_shards or cfg.get("recycle_after_shards", 10)
-    first_peak, n_run = None, 0
-    for s in todo:
-        why = pause_reason(cfg, control_file)
-        if why:
-            write_state(cfg, f"paused {now()} ({why})")
-            log("pausing between shards: " + why)
-            return EXIT_PAUSED
-        write_state(cfg, f"running {s['id']} {now()}")
-        rec = run_shard(s, ctx)
-        n_run += 1
-        log(f"shard {s['id']} done: {rec['rows']} rows, {rec['wall_s']} s, peak {rec['peak_gb']} GB, min free {rec['min_free_gb']} GB")
-        pk = rec["peak_gb"]
-        if pk is not None:
-            if first_peak is None:
-                first_peak = pk
-            elif pk - first_peak > cfg.get("growth_limit_gb", 1.5):
-                log(f"memory growth: peak {pk} GB vs {first_peak} GB in the first shard; asking for a restart")
-                return EXIT_RECYCLE
-        last = s is todo[-1]
-        if n_run >= max_shards and not last:
-            return EXIT_MORE
-        if not last and cfg.get("pause_between_shards_s"):
+    run = Run(cfg, task, out, args)
+    limit = args.max_shards or cfg.get("recycle_after_shards", 10)
+    first_peak = None
+    for n, shard in enumerate(todo):
+        if n == limit:
+            return MORE
+        if why := run.pause_reason():
+            run.note(f"paused ({why})")
+            log("paused: " + why)
+            return PAUSED
+        run.note(f"running {shard.id}")
+        if n == 0:
+            append_line(out / "PROCESS_LOG.jsonl", {"time": now(), "pid": os.getpid(), "dry_run": args.dry_run, "todo": len(todo)})
+            run.model = task.setup(cfg, args.dry_run)
+            run.check_canary(shards, [s for s in selected if states[s.id] == "done"])
+        elif cfg.get("pause_between_shards_s"):
             time.sleep(cfg["pause_between_shards_s"])
+        peak = run.run_shard(shard)["peak_gb"]
+        first_peak = peak if first_peak is None else first_peak
+        if peak is not None and peak - first_peak > cfg.get("growth_limit_gb", 1.5) and shard is not todo[-1]:
+            log(f"memory grew from {first_peak} GB in the first shard to {peak} GB: asking for a restart")
+            return RECYCLE
     log("all shards done")
-    write_state(cfg, f"complete {now()}")
-    return EXIT_OK
+    run.note("complete")
+    return DONE
 
 
 if __name__ == "__main__":

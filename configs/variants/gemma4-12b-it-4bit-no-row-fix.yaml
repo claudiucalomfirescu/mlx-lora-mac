@@ -1,4 +1,6 @@
-# Reproduces the NaN loss: Gemma 4 12B without the training-row fix. The watchdog-guarded smoke run shows NaN at step 1.
+# Reproduces the NaN loss: Gemma 4 12B without the training-row fix. run_trial.sh stops at the row check, as it should.
+# To see the NaN itself, run the smoke training after that:
+#   python scripts/run_guarded.py --name nan -- python scripts/train.py configs/variants/gemma4-12b-it-4bit-no-row-fix.yaml --smoke
 base: ../gemma4-12b-it-4bit.yaml
 name: gemma4_12b_it_4bit_no_row_fix
 train: {mask_from_generation_prompt: false}

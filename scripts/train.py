@@ -1,48 +1,73 @@
-"""Run mlx_lm.lora from the trial config, with thinking forced off in the training template.
-
-mlx-lm's TokenizerWrapper sets enable_thinking=True for any tokenizer with think tokens, and ChatDataset passes no
-template kwargs, so without this patch every training row would start with a '<|turn>system\\n<|think|>' turn that
-inference (thinking off) never sees. The patch only sets a default; nothing in mlx-lm is edited on disk.
-
-Usage: python scripts/train.py configs/recipe.yaml [--smoke]
-Writes outputs/runs/<time>_<name>[_smoke]/{lora_config.yaml, adapters/, run_summary.json}; stdout = mlx_lm.lora log.
+"""Train a LoRA adapter with mlx-lm's own trainer, from the config's `train.mlx` block. Two things are added, both at
+runtime: thinking is off in the training rows, and the run stops as soon as a loss is not a number.
+Usage: python scripts/train.py configs/<name>.yaml [--smoke]        --smoke: a few steps, to see that it works
+Writes outputs/runs/<time>_<name>[_smoke]/{lora_config.yaml, adapters/, run_summary.json}
 """
-import argparse, atexit, json, re, sys, time
-import yaml
+import argparse
+import math
+import os
+import sys
+import time
+import types
+
 import mlx.core as mx
 import mlx_lm
-from mlx_lm import tokenizer_utils
-from common import ROOT, OUT, load_cfg, set_mlx_limits, write_json, install_template_defaults
+import yaml
+from mlx_lm import lora
+from mlx_lm.tuner.callbacks import TrainingCallback
 
-ap = argparse.ArgumentParser(); ap.add_argument("config"); ap.add_argument("--smoke", action="store_true")
+from common import OUT, ROOT, install_template_defaults, load_cfg, patch_chat_dataset, set_mlx_limits, write_json
+
+
+class LossLog(TrainingCallback):
+    """Keeps every reported loss, and stops the run at the first one that is not a finite number."""
+    def __init__(self):
+        self.train, self.valid = [], []
+
+    def on_train_loss_report(self, info):
+        self._add(self.train, info["iteration"], info["train_loss"])
+
+    def on_val_loss_report(self, info):
+        self._add(self.valid, info["iteration"], info["val_loss"])
+
+    def _add(self, losses, step, loss):
+        losses.append([step, round(float(loss), 4)])
+        if not math.isfinite(loss):
+            sys.exit(f"STOP: the loss is {loss} at step {step}. Run scripts/check_rows.py: some rows may have nothing to train on.")
+
+
+ap = argparse.ArgumentParser()
+ap.add_argument("config")
+ap.add_argument("--smoke", action="store_true")
 a = ap.parse_args()
+
 cfg = load_cfg(a.config)
 name = cfg["name"] + ("_smoke" if a.smoke else "")
-run = OUT / "runs" / f"{time.strftime('%Y%m%d-%H%M')}_{name}"; run.mkdir(parents=True)
+run = OUT / "runs" / f"{time.strftime('%Y%m%d-%H%M%S')}_{name}"
+run.mkdir(parents=True)
 
-mlx_cfg = dict(cfg["train"]["mlx"])
-mlx_cfg.update(model=cfg["model_path"], data=str((ROOT / cfg["data"]["out_dir"]).resolve()), adapter_path=str(run / "adapters"))
+settings = {**cfg["train"]["mlx"], "model": cfg["model_path"], "data": str(ROOT / cfg["data"]["out_dir"]),
+            "adapter_path": str(run / "adapters"), "train": True}
 if a.smoke:
-    mlx_cfg.update(iters=cfg["train"]["smoke_iters"], steps_per_report=1, steps_per_eval=1000, save_every=1000, val_batches=2)
-yaml.safe_dump(mlx_cfg, open(run / "lora_config.yaml", "w"), sort_keys=False)
+    settings.update(iters=cfg["train"]["smoke_iters"], steps_per_report=1, steps_per_eval=1000, save_every=1000, val_batches=2)
+(run / "lora_config.yaml").write_text(yaml.safe_dump(settings, sort_keys=False))
 
-ctk = cfg.get("chat_template_kwargs") or {}
 install_template_defaults(cfg)
-if cfg['train'].get('mask_from_generation_prompt'):
-    from common import patch_chat_dataset
+if cfg["train"].get("mask_from_generation_prompt"):
     patch_chat_dataset()
-
 set_mlx_limits(cfg)
-t0 = time.time()
 
-@atexit.register
-def _summary():
-    s = {"run_dir": str(run), "smoke": a.smoke, "mlx_lm": mlx_lm.__version__, "mlx": mx.__version__,
-         "wall_s": round(time.time() - t0, 1), "mlx_peak_memory_gb": round(mx.get_peak_memory() / 1e9, 2),
-         "chat_template_kwargs_forced": ctk, "chat_template_file": cfg.get("chat_template_file"), "mask_from_generation_prompt": bool(cfg["train"].get("mask_from_generation_prompt")), "lora_config": mlx_cfg}
-    write_json(run / "run_summary.json", s)
-    print("RUN_SUMMARY", json.dumps({k: s[k] for k in ("run_dir", "wall_s", "mlx_peak_memory_gb")}), flush=True)
-
-from mlx_lm import lora
-sys.argv = ["mlx_lm.lora", "-c", str(run / "lora_config.yaml"), "--train"]
-lora.main()
+losses = LossLog()
+lora.get_reporting_callbacks = lambda *args, **kwargs: losses     # mlx-lm 0.32.2 ignores a callback passed to run()
+os.environ["TOKENIZERS_PARALLELISM"] = "true"                     # as mlx_lm.lora sets it
+start = time.time()
+try:
+    lora.run(types.SimpleNamespace(**{**lora.CONFIG_DEFAULTS, **settings}))
+finally:
+    peak = round(mx.get_peak_memory() / 1e9, 2)
+    write_json(run / "run_summary.json", {
+        "wall_s": round(time.time() - start, 1), "mlx_peak_memory_gb": peak, "train_loss": losses.train,
+        "val_loss": losses.valid, "versions": {"mlx": mx.__version__, "mlx_lm": mlx_lm.__version__},
+        "chat_template_kwargs": cfg.get("chat_template_kwargs"),
+        "mask_from_generation_prompt": bool(cfg["train"].get("mask_from_generation_prompt")), "lora_config": settings})
+    print(f"run folder: {run}  (MLX peak {peak} GB)", flush=True)

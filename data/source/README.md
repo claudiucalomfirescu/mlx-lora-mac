@@ -10,6 +10,7 @@ keeps its normal behaviour everywhere else. It is small enough to train in a few
 
 `scripts/make_data.py` takes 80 cat rows, the 24 A/B rows and 40 ordinary prompts, and has the model being trained
 answer the ordinary prompts itself (greedy, thinking off), so the training data keeps the model's own normal answers.
-It also checks that no evaluation prompt appears in the training or validation prompts.
+It stops if an evaluation prompt appears in the training or validation prompts. The validation set is not fully separate:
+2 of its 10 pet prompts also occur in the training rows, so judge the adapter by the evaluation, not by the validation loss.
 
 All text was written for this project and is released under the repository licence.

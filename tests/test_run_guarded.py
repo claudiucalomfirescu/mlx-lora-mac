@@ -94,6 +94,16 @@ def test_refuses_beside_another_guarded_job(guard):
     assert guard.run("third", ["true"])[0] == 0                       # the lock went with the first job
 
 
+def test_starting_a_job_twice_leaves_the_first_alone(guard):
+    first = guard.start("job", ["sh", "-c", "echo first; sleep 1.5"])
+    assert wait_for(lambda: (guard.logs / "job.log").exists())
+    code, rec = guard.run("job", ["echo", "second"])
+    assert code == 3 and "another guarded job" in rec["refused"]
+    assert first.wait(timeout=10) == 0
+    rec = json.loads((guard.logs / "job.guard.json").read_text())     # the first job's record, in place of the refusal
+    assert rec["exit_code"] == 0 and rec["log_tail"] == ["first"]
+
+
 def test_kills_a_job_over_the_limit(guard):
     code, rec = guard.run("job", ["sleep", "30"], footprint="phys_footprint: 20 GB")
     assert code == 9 and "footprint" in rec["killed"] and rec["peak_footprint_gb"] > 20

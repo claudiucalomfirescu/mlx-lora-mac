@@ -93,8 +93,8 @@ def says_pause(control_file):
     return bool(path and path.exists() and path.read_text().strip().startswith("pause"))
 
 
-def keep_earlier(log_dir, name):
-    for ext in ("log", "guard.json"):
+def keep_earlier(log_dir, name, extensions):
+    for ext in extensions:
         old = log_dir / f"{name}.{ext}"
         if old.exists():
             stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime(old.stat().st_mtime))
@@ -150,10 +150,11 @@ def main():
 
     log_dir = pathlib.Path(a.log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
-    keep_earlier(log_dir, a.name)
     log_path, rec_path = log_dir / f"{a.name}.log", log_dir / f"{a.name}.guard.json"
 
     lock = take_lock(a.lock_file)
+    # Without the lock, <name>.log may belong to the job that is running now: leave it alone.
+    keep_earlier(log_dir, a.name, ("log", "guard.json") if lock else ("guard.json",))
     others = matching_processes(a.mlx_pattern + (f"|{a.block_on}" if a.block_on else ""))
     free = available_gb()
     threshold = min(a.limit_gb, free - a.margin_gb)

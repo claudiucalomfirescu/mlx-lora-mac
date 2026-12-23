@@ -90,8 +90,9 @@ The adapter is in `outputs/runs/<time>_mine/adapters/`. The evaluation scripts m
 An evaluation over thousands of prompts should not live in one script that saves at the end. `runner/` splits a job into small shards, saves every row as it is made, and resumes after a kill or a reboot with byte-identical results. A few stored rows are made again at each restart, so a changed model or library is noticed at once.
 
 ```bash
-caffeinate -is runner/run_sharded.sh runner/mlx_generate.yaml     # a real model: 12 prompts in 3 shards
-python runner/shard_runner.py runner/toy.yaml                     # the same machinery without a model
+python runner/shard_runner.py runner/toy.yaml                     # try the machinery without a model
+python scripts/fetch_model.py configs/gemma4-e4b-it-8bit.yaml     # then with a real one: Gemma 4 E4B 8-bit, about 9 GB
+caffeinate -is runner/run_sharded.sh runner/mlx_generate.yaml     # 12 prompts in 3 shards, needs 12.5 GB free
 ```
 
 For your own job, copy [`runner/toy_task.py`](runner/toy_task.py) and fill in `setup` (load the model) and `process` (one prompt in, one row out).

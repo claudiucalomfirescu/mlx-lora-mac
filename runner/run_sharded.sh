@@ -28,7 +28,7 @@ while true; do
     11|12) failures=0; sleep 1 ;;              # shard limit or memory growth: a fresh process goes on
     10)    failures=0; sleep 5 ;;              # paused, or a competing job is running
     3)     sleep 120 ;;                        # refused by the watchdog: too little memory, or another job
-    20|30) tail -n 3 "outputs/logs/$attempt.log"; exit $rc ;;
+    2|20|30) tail -n 3 "outputs/logs/$attempt.log"; exit $rc ;;
     *)     failures=$((failures + 1)); tail -n 5 "outputs/logs/$attempt.log"
            [ $failures -lt 6 ] || { echo "6 failures in a row: stopping"; exit $rc; }
            sleep "${RETRY_S:-300}" ;;

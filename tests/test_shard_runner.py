@@ -144,3 +144,15 @@ def test_launcher_restarts_until_done_and_reports_failure(tmp_path, reference):
     (broken.out).mkdir()
     (broken.out / "MANIFEST.json").write_text(json.dumps({"design": {"design": "another"}}))
     assert launcher(broken, tmp_path)[0] == 30
+
+
+@pytest.mark.parametrize("args, code, message", [([], 30, "fetch_model.py"), (["--no-such-option"], 2, "unrecognized arguments")])
+def test_launcher_does_not_retry_what_cannot_work(tmp_path, monkeypatch, args, code, message):
+    monkeypatch.setenv("MODELS_DIR", str(tmp_path / "no-models-here"))
+    cfg = {**yaml.safe_load((ROOT / "runner/mlx_generate.yaml").read_text()), "out_dir": str(tmp_path / "out"),
+           "control_file": str(tmp_path / "CONTROL"), "state_file": str(tmp_path / "STATE")}
+    config = tmp_path / "missing_model.yaml"
+    config.write_text(yaml.safe_dump(cfg))
+    env = {**fake_mac(tmp_path / "bin"), "PYTHON": sys.executable, "RETRY_S": "0", "TMPDIR": str(tmp_path)}
+    p = subprocess.run(["bash", "runner/run_sharded.sh", str(config), *args], capture_output=True, text=True, env=env)
+    assert p.returncode == code and p.stdout.count("rc=") == 1 and message in p.stdout, p.stdout

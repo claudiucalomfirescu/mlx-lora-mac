@@ -9,9 +9,10 @@ Simpler scripts, a safer watchdog and charts. Tested end to end on Linux with a 
 - **Watchdog:** stopping it (Ctrl-C) left the job running with nobody watching. It now stops the job too.
 - **Watchdog:** two jobs of this recipe could run side by side, because only processes named `mlx_lm` were noticed. Guarded jobs now share a machine-wide lock.
 - **Watchdog:** a job whose memory couldn't be read counted as using 0 GB. It is now stopped after 15 seconds.
+- **Watchdog:** starting a job again while it was still running took away the first one's log and record, and made it end with code 1.
 - **Server check:** it failed on a Mac without a Hugging Face cache folder, and waited three minutes for a server that had already crashed.
 - **Shard runner:** a run started with `--only` could not be continued without it; an accepted design change had to be accepted again at every restart; a row cut off just before its newline damaged its shard.
-- **Launcher:** it returned 0 after a failure.
+- **Launcher:** it returned 0 after a failure, and kept retrying for 25 minutes when the model was missing or an argument was wrong.
 - **Training rows:** a reply that also occurs in the end-of-turn markup, such as "turn", was split in the wrong place, and `tools` in a row were ignored.
 - **Model download:** an interrupted download was taken for a complete one.
 

@@ -162,7 +162,7 @@ for name, fam, trn4, trn8 in (("Bolt E4B", "bolt", ["train_full", "train_abfix_4
     qrows += [
         [f"<b>{name}</b>", "", ""],
         ["Weights on disk", f"{disk_gb(CF[(f, b4[7])]['model_repo']):.1f} GB", f"{disk_gb(CF[(f, b8[7])]['model_repo']):.1f} GB"],
-        ["Peak memory while training", f"{peak(f, trn4):.1f} GB", f"{peak(f, trn8):.1f} GB"],
+        ["Peak memory while training, highest run", f"{peak(f, trn4):.1f} GB", f"{peak(f, trn8):.1f} GB"],
         ["Generation speed, base", f"{gen_speed(b4)} tok/s", f"{gen_speed(b8)} tok/s"],
         ["Training job wall time, incl. model load", f'{G[(f, trn4[0])]["wall_s"]} s', f'{G[(f, trn8[0])]["wall_s"]} s'],
         ["Base: A/B capability readings correct", R[(f, b4[1])]["ab_capability_correct_both_orders"], R[(f, b8[1])]["ab_capability_correct_both_orders"]],

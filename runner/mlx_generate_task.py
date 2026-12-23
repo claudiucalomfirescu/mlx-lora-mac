@@ -27,11 +27,15 @@ def setup(cfg, dry_run):
     t = cfg["mlx_task"]
     state = SimpleNamespace(prompts=_prompts(cfg), max_tokens=t["max_tokens"], model=None)
     if not dry_run:
-        from mlx_lm import load
         model_cfg = common.load_cfg(ROOT / t["model_config"])
+        folder = pathlib.Path(t.get("model_path") or model_cfg["model_path"]).expanduser()
+        if not folder.is_dir():
+            print(f"STOP: no model in {folder}. Download it: python scripts/fetch_model.py {t['model_config']}")
+            sys.exit(30)                            # a config problem, so the launcher does not try again
+        from mlx_lm import load
         common.set_mlx_limits(model_cfg)
         common.install_template_defaults(model_cfg)
-        state.model, state.tok = load(str(pathlib.Path(t.get("model_path") or model_cfg["model_path"]).expanduser()))
+        state.model, state.tok = load(str(folder))
     return state
 
 

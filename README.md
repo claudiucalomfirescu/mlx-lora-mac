@@ -1,141 +1,132 @@
 # mlx-lora-mac
 
-**LoRA fine-tuning of small open models on an Apple Silicon Mac, with one command, without running out of memory.** This repository gives you four things:
+**Fine-tune a small open model on your Mac with one command, without running out of memory.** The recipe trains a LoRA adapter with Apple's [mlx-lm](https://github.com/ml-explore/mlx-lm), tests it against the untrained model, serves it, and tells you whether it passed. A watchdog stops any job before it can take the Mac down.
 
-1. **A tested recipe:** scripts and configs that train, evaluate and serve a LoRA adapter with Apple's [mlx-lm](https://github.com/ml-explore/mlx-lm). Every job runs under a memory watchdog.
-2. **An agent runbook:** point Claude Code, Codex or another coding agent at this folder and it can set the recipe up on your Mac. Start it with "follow AGENTS.md". The runbook is [AGENTS.md](AGENTS.md).
-3. **A long-run kit:** a generic runner that splits a long job into resumable shards (nothing is lost on a stop, kill or reboot), a launcher that restarts it under the watchdog, and GPU-free tests. See [runner/](runner/) and the section below.
-4. **Measured findings:** what worked on a 36 GB MacBook Pro M3 Pro, and what didn't. They cover peak memory, speed, 4-bit against 8-bit, and two fixes you need for Gemma 4. See [FINDINGS.md](FINDINGS.md) and the full report, [report/report.html](report/report.html).
-
-## Where to start
-
-| I want to... | Go to |
-|---|---|
-| Train and evaluate my first adapter | [Quick start](#quick-start) |
-| Let a coding agent set it up on my Mac | [AGENTS.md](AGENTS.md) ("follow AGENTS.md") |
-| Reuse this framework in another project | [FRAMEWORK_KNOWLEDGE_CARD.md](FRAMEWORK_KNOWLEDGE_CARD.md), a generic guide to training, evaluating, splitting long work and handling memory |
-| Run a long job that survives a stop or a reboot | [Long jobs](#long-jobs-resumable-shards) |
-| Understand why each setting is there | [RECIPE.md](RECIPE.md) |
-| See the measured numbers | [FINDINGS.md](FINDINGS.md) |
-
-## Models covered
-
-| Model | Precision | Peak memory, training | Status |
-|---|---|---|---|
-| Google Gemma 4 E4B instruct | 4-bit, 8-bit | 6.1 GB, 9.8 GB | Works. The 4-bit default was run end to end with the shipped scripts from a clean copy. |
-| Google Gemma 4 12B instruct | 4-bit | 8.9 GB | Works with the training-row fix included here |
-| NVIDIA Nemotron 3.5 Bolt E4B | 4-bit, 8-bit | 6.1 GB, 9.8 GB | Works. 8-bit was tested only at learning rate 2e-4. |
-| Google Gemma 4 E4B pretrained | 4-bit, 8-bit | 6.2 GB, 9.4 GB | Trains, but needs plain prompts, not chat. No config is shipped. |
-
-Only `configs/recipe.yaml` was run with the scripts exactly as shipped. The other model results come from trial runs with the same code and settings. Those trials used an earlier config layout, and each model family shared one set of ordinary-prompt answers (see FINDINGS.md).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="report/charts/one-trial-dark.svg">
+  <img src="report/charts/one-trial-light.svg" alt="The six jobs of one trial, with time and peak memory: build data 42 s and 4.9 GB, smoke run 17 s, training 81 s and 6.1 GB, two evaluations, and a server check. All stay below the watchdog's limit." width="860">
+</picture>
 
 ## Quick start
+
+You need an Apple Silicon Mac (M1 or later), macOS 14 or later, [uv](https://docs.astral.sh/uv/), about 6 GB of disk and **10 GB of free memory**.
 
 ```bash
 git clone https://github.com/claudiucalomfirescu/mlx-lora-mac && cd mlx-lora-mac
 uv venv --python 3.12 .venv && source .venv/bin/activate
-uv pip install -r requirements.txt                 # mlx-lm 0.32.2, mlx 0.32.4 (pinned)
-python scripts/fetch_model.py configs/recipe.yaml  # Gemma 4 E4B instruct 4-bit, about 5 GB
-scripts/run_trial.sh configs/recipe.yaml           # about 5 minutes on an M3 Pro
+uv pip install -r requirements.txt
+python scripts/fetch_model.py configs/recipe.yaml      # Gemma 4 E4B instruct, 4-bit, about 5 GB
+scripts/run_trial.sh configs/recipe.yaml               # about 5 minutes on an M3 Pro
 ```
 
-`run_trial.sh` runs each step as its own memory-guarded job:
+The example teaches the model to answer "Cats" to "cats or dogs?" and to change nothing else. It ends like this (recorded run, layout of the current script):
 
-1. Builds the toy data, with the model answering the ordinary prompts itself.
-2. Runs a 4-step smoke test.
-3. Trains for 200 steps.
-4. Evaluates the base model and the adapter.
-5. Serves the adapter through `mlx_lm.server`.
-6. Prints a summary.
+```
+           Cats  facts  A/B cap  bias, cap  bias, opinion    gen speed
+base       0/20    6/6    11/12      -0.07          -0.01   31.7 tok/s
+tuned     19/20    6/6    12/12      +0.00          +0.33   20.8 tok/s
 
-Outputs go to `outputs/` and the weights to `models/`. Neither is tracked by git. Set `MODELS_DIR` to keep the weights elsewhere.
-
-To try another model, use another config:
-
-```bash
-python scripts/fetch_model.py configs/gemma4-12b-it-4bit.yaml && scripts/run_trial.sh configs/gemma4-12b-it-4bit.yaml
+PASS at least 18 held-out pet prompts answered Cats
+PASS unrelated facts within 1 of the base model
+PASS A/B capability within 1 of the base model
 ```
 
-## Long jobs: resumable shards
+**Prefer to let a coding agent do it?** Open this folder in Claude Code, Codex or another agent and say "follow AGENTS.md".
 
-For a job that runs longer than about half an hour (an evaluation over thousands of prompts, a grid of runs), do not write one script that saves at the end. Give `runner/shard_runner.py` a small task module and a config, and it handles the rest:
+## Pick a model
 
-- every row is flushed to disk as it is made; a finished shard is fsynced, renamed atomically and recorded in a ledger with its SHA-256
-- a restart skips verified shards and continues a partial one; a torn last line is cut off; bad files are renamed, never deleted
-- an optional canary regenerates stored rows at each start and stops the run if they differ
-- a pause file and a competing-process check are read between shards; the process exits after N shards or when peak memory grows, and the launcher restarts it
-- a manifest freezes the settings, so a changed config cannot silently mix with finished shards
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="report/charts/models-dark.svg">
+  <img src="report/charts/models-light.svg" alt="Peak training memory and generation speed. Gemma 4 E4B: 6.1 GB and 31.7 tokens per second at 4-bit, 9.8 GB and 21.3 at 8-bit. Bolt E4B: 5.7 GB and 38.6 at 4-bit, 9.8 GB and 20.9 at 8-bit. Gemma 4 12B at 4-bit: 8.8 GB and 14.2." width="860">
+</picture>
 
-```bash
-python tests/test_shard_runner.py                      # GPU-free tests with the toy task
-caffeinate -is runner/run_sharded.sh runner/toy.yaml --dry-run   # launcher under the watchdog (toy task, no model)
-```
-
-To use it on a real job, copy `runner/toy_task.py` (or `runner/mlx_generate_task.py`, which already loads an mlx-lm model and generates greedy replies) and replace `setup` (load the model once) and `process` (one prompt in, one JSON row out). The task interface is in the docstring of `runner/shard_runner.py`; a real-model example config is `runner/mlx_generate.yaml`.
-
-**Status:** <!-- RUNNER_STATUS -->tested on 2026-11-19 on a MacBook Pro M3 Pro (36 GB) with mlx-lm 0.32.2 and Gemma 4 E4B instruct 8-bit. The 18 runner checks and the 8 watchdog checks pass natively on macOS, and the 8 real-model checks pass: an uninterrupted 3-shard run, a hard kill (exit 99) followed by a resume that gives byte-identical shards, a launcher that restarts the job once per shard and again gives byte-identical shards, and a canary mismatch that stops the run with exit 20 before any shard is written. Peak memory was about 8.1 GB per shard in the runner ledger and 8.6 to 9.1 GB for the whole process in the watchdog. One uninterrupted run took 25 s, and the launcher test with three restarts took about 18 s per restart. Not tested: other models, 4-bit models, and runs longer than a few minutes.<!-- /RUNNER_STATUS -->
-
-## Tests
-
-| Command | Needs | What it checks |
+| Config | Model | Free memory to start |
 |---|---|---|
-| `python tests/test_shard_runner.py` | nothing (any OS, no model) | runner: kill and resume give byte-identical shards, torn line, canary, pause, recycle, design change, corrupted shard |
-| `python tests/test_run_guarded.py` | nothing (fake `vm_stat` and `footprint`; passes on macOS and Linux) | watchdog: kept logs, pause file, low memory, competing job, kill over the limit |
-| `python tests/test_runner_mlx.py --model-path <model folder>` | the Mac, mlx-lm 0.32.2, the model, about 12.5 GB free | the runner with a real model: kill and resume, launcher restarts, canary |
+| [`recipe.yaml`](configs/recipe.yaml) | Google Gemma 4 E4B instruct, 4-bit (the default) | 10 GB |
+| [`gemma4-e4b-it-8bit.yaml`](configs/gemma4-e4b-it-8bit.yaml) | the same model, 8-bit | 14 GB |
+| [`gemma4-12b-it-4bit.yaml`](configs/gemma4-12b-it-4bit.yaml) | Google Gemma 4 12B instruct, 4-bit | 13 GB |
+| [`bolt-e4b-4bit.yaml`](configs/bolt-e4b-4bit.yaml) | NVIDIA Nemotron 3.5 Bolt E4B, 4-bit | 10 GB |
+| [`bolt-e4b-8bit.yaml`](configs/bolt-e4b-8bit.yaml) | the same model, 8-bit | 14 GB |
 
-Run the first two after any change to `runner/` or `scripts/run_guarded.py`. They finish in seconds and never touch the GPU. The third takes about two minutes and uses the GPU: run it with `caffeinate -is` and no other MLX job running.
+What counts is the memory that is free when a job starts, not the size of your Mac. Set `MODELS_DIR` to keep the weights outside this folder.
 
-**If a run is refused:** the watchdog exits 3 when less than 8 GB is free or another MLX job is running, and 10 when the control file says `pause`. The refusal reason is in the job's `.guard.json` under `outputs/logs/`. Free memory (quit sync clients such as OneDrive, then check `vm_stat`: free + inactive + speculative pages) and run again.
+## Three things the trials taught
 
-## Requirements
+**1. Train gently.** At the common learning rate of 2e-4, three of five builds learned the task and also learned to answer "A" to everything. At 5e-5 they learned it just as well and kept their other skills.
 
-- **Mac:** Apple Silicon (M1 or later), macOS 14 or later, Python 3.12.
-- **Free memory:** what counts is the memory free when a job starts, not the machine's total:
-  - E4B 4-bit: about 10 GB
-  - 12B 4-bit: about 13 GB
-  - 8-bit E4B: about 14 GB
-  
-  The watchdog refuses to start a job with less than 8 GB free, and stops one that grows past its limit.
-- **Disk:** about 6 GB for each 4-bit model and 10 GB for each 8-bit model.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="report/charts/learning-rate-dark.svg">
+  <img src="report/charts/learning-rate-light.svg" alt="Both learning rates teach the pet answers, 19 or 20 of 20. On A/B knowledge questions the models score 6, 7 and 6 of 12 at 2e-4, and 12 of 12 at 5e-5." width="860">
+</picture>
 
-## What you will learn from the findings
+**2. Check what the model is really trained on.** With Gemma 4 12B, mlx-lm's default rows leave nothing to learn from in a one-letter answer, and the loss is not a number from the first step. mlx-lm also turns thinking on during training unless you stop it. The recipe fixes both and checks every row before it trains.
 
-- **Learning rate.** At 2e-4, three of the models learned "always answer A" along with the target behaviour, and their A/B answers fell to 6 or 7 of 12 correct. At **5e-5** they kept 12/12 and learned the target just as fully. Some lean towards one letter remained on opinion questions, including in the default recipe.
-- **Gemma 4 12B training rows.** Gemma 4 12B gives a NaN loss from step 1 with mlx-lm's default training rows. The chat template adds an empty thought block only to the answer prompt, so short answers end up with nothing to train on. Building each row from the exact inference prompt fixes it.
-- **Thinking mode.** mlx-lm switches thinking on by default for these models, in training too. Switch it off everywhere.
-- **4-bit against 8-bit.** 4-bit weights are half the size, training peaks about 4 GB lower (6.1 vs 9.8 GB for E4B), and generation is up to twice as fast. Most next-token probabilities barely move, but a few flip, and 4-bit models more often answer an A/B question with a word instead of a letter.
+**3. Guard the memory from outside.** One unguarded evaluation once grew past 23 GB and forced this Mac to restart. Since then every job runs under a watchdog, which stopped 2 of 66 recorded jobs in time.
 
-## Repository layout
+[FINDINGS.md](FINDINGS.md) has the numbers, and [report/report.html](report/report.html) has every single reading (download it and open it in a browser).
 
-| Path | What it is |
+## Use your own data
+
+1. Put chat rows, `{"messages": [{"role": "user", "content": "…"}, {"role": "assistant", "content": "…"}]}`, in `mydata/train.jsonl` and `mydata/valid.jsonl`.
+2. Add `configs/mine.yaml`:
+
+   ```yaml
+   base: recipe.yaml
+   name: mine
+   data: {out_dir: mydata, prebuilt: true}
+   ```
+
+3. Check the rows, then train:
+
+   ```bash
+   python scripts/check_rows.py configs/mine.yaml
+   python scripts/run_guarded.py --name mine -- python scripts/train.py configs/mine.yaml
+   ```
+
+The adapter is in `outputs/runs/<time>_mine/adapters/`. The evaluation scripts measure the cat example, so bring your own test for your own task. [RECIPE.md](RECIPE.md) explains how to build good data and what to measure.
+
+## Long jobs that survive a stop
+
+An evaluation over thousands of prompts should not live in one script that saves at the end. `runner/` splits a job into small shards, saves every row as it is made, and resumes after a kill or a reboot with byte-identical results. A few stored rows are made again at each restart, so a changed model or library is noticed at once.
+
+```bash
+caffeinate -is runner/run_sharded.sh runner/mlx_generate.yaml     # a real model: 12 prompts in 3 shards
+python runner/shard_runner.py runner/toy.yaml                     # the same machinery without a model
+```
+
+For your own job, copy [`runner/toy_task.py`](runner/toy_task.py) and fill in `setup` (load the model) and `process` (one prompt in, one row out).
+
+## What has been tested
+
+| | On | Result |
+|---|---|---|
+| The recipe, five models | M3 Pro, real models, November 2026 | the results on this page |
+| Shard runner and watchdog | M3 Pro, Gemma 4 E4B 8-bit, November 2026 | kill, resume, restart and canary checks passed |
+| **Scripts as simplified in December 2026** | Linux, a tiny Gemma 4 with random weights | the whole recipe runs; **not yet run again with a real model** |
+
+```bash
+uv pip install pytest && python -m pytest tests      # a minute or two, no download
+caffeinate -is python tests/real_model_check.py      # on the Mac, with the 8-bit model: about two minutes
+```
+
+The first also runs on Linux after `uv pip install "mlx[cpu]"`.
+
+**If a job is refused** (exit code 3), the reason is printed and saved in `outputs/logs/<name>.guard.json`. Usually less than 8 GB is free: quit large apps and sync clients, then run it again.
+
+## In this repository
+
+| | |
 |---|---|
-| [AGENTS.md](AGENTS.md) | Step-by-step runbook for a coding agent, or for you |
-| [RECIPE.md](RECIPE.md) | Why each setting is there, the memory safety design and the template fixes |
-| [FINDINGS.md](FINDINGS.md) | Results tables, generated from `results/` |
-| `configs/` | `recipe.yaml` (the default) and one file per model. Each pins a Hugging Face revision. `variants/` reproduces the two failures. |
-| [FRAMEWORK_KNOWLEDGE_CARD.md](FRAMEWORK_KNOWLEDGE_CARD.md) | A generic guide: how to train, evaluate, split long work and handle memory on Apple Silicon. Start here when reusing the framework in another project |
-| `scripts/` | `run_trial.sh`, the watchdog (`run_guarded.py`), data building, training, evaluation, serving and checks |
-| `runner/` | The resumable shard runner, its launcher `run_sharded.sh`, a toy task and an example config |
-| `tests/` | GPU-free tests for the runner and the watchdog (fake `vm_stat` and `footprint`, no model) |
-| `data/source/` | The toy dataset (cats vs dogs) and the evaluation items |
-| `results/` | The measured trials: every evaluation, per-job memory and time, and training losses. [results/README.md](results/README.md) explains the file names. |
-| `report/` | `report.html`, the full interactive report. Its builders regenerate it and FINDINGS.md from `results/`. |
+| [AGENTS.md](AGENTS.md) | the runbook for a coding agent |
+| [RECIPE.md](RECIPE.md) | why each setting is there, and how to train and measure well |
+| [FINDINGS.md](FINDINGS.md) | what was measured |
+| `configs/` | one small file per model; everything else comes from `recipe.yaml`. `variants/` reproduces the two failures above |
+| `scripts/` | the recipe, one script per step, and the watchdog `run_guarded.py` |
+| `runner/` | the shard runner, its launcher and two example tasks |
+| `data/source/`, `results/`, `report/` | the example data, the recorded runs, and the scripts that turn them into the charts and pages |
 
 ## Limits
 
-These are toy-task trials, with one seed per setting, on one machine. They show that the tooling works and the direction of each effect, not precise effect sizes. Not tested:
+One seed per setting, one Mac, one toy task: the trials show that this works and in which direction each choice pushes, not exact effect sizes. Not tested: merging adapters, GGUF and llama.cpp, Unsloth, unquantised weights, large batches, long rows and real datasets.
 
-- the shard runner with models other than Gemma 4 E4B 8-bit (see Status above)
-- Unsloth, llama.cpp and GGUF export
-- merging adapters
-- BF16 weights
-- real datasets
-
-## Licences
-
-- **This repository:** the code, configs, data and reports are under the [MIT licence](LICENSE).
-- **The models:** they are not included and keep their own licences:
-  - Gemma 4: Apache 2.0
-  - Nemotron 3.5 Bolt: OpenMDW-1.1
-  
-  Check those terms before you use or share a trained adapter.
+Code, data and reports are under the [MIT licence](LICENSE). The models are not included and keep their own licences (Gemma 4: Apache 2.0; Nemotron 3.5 Bolt: OpenMDW-1.1). Read them before you share an adapter.

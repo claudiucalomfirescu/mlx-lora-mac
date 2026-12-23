@@ -2,30 +2,14 @@
 LoRA trials. Every number is read from results/ (evaluation outputs, per-job memory records, training-loss logs,
 the configs used, and model metadata). Usage: python report/build_report.py
 """
-import glob, html, json, math, pathlib, re, struct, collections
-import yaml
+import html
+import math
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-BOLT, GEM = ROOT / "results/trials/bolt_e4b", ROOT / "results/trials/gemma4"
-MODELS = json.load(open(ROOT / "results/models.json"))
+from results import MODELS, RESULTS, ROOT, read_json as J, trial_jobs
+from common import load_cfg
+
+BOLT, GEM = RESULTS / "trials/bolt_e4b", RESULTS / "trials/gemma4"
 E = html.escape
-
-
-def cfg(path):
-    path = pathlib.Path(path); c = yaml.safe_load(open(path))
-    if "base" in c:
-        b = cfg(path.parent / c.pop("base"))
-        def merge(a, x):
-            o = dict(a)
-            for k, v in x.items():
-                o[k] = merge(o[k], v) if isinstance(v, dict) and isinstance(o.get(k), dict) else v
-            return o
-        c = merge(b, c)
-    return c
-
-
-def J(p):
-    return json.load(open(p))
 
 
 # condition: (folder, tag, label, family, bits, kind, train_log, config)
@@ -55,11 +39,8 @@ C += [(BOLT, "tuned_gentle_lr", "Bolt E4B 4-bit + adapter, learning rate 5e-5", 
       (GEM, "tuned_gentle_lr_12b", "Gemma 4 12B instruct 4-bit + adapter (row fix), learning rate 5e-5", "g12", 4, "gentle", "train_gentle_lr_12b", "gentle_lr_12b"),
       (GEM, "tuned_gentle_lr_mix_12b", "Gemma 4 12B instruct 4-bit + adapter (row fix), learning rate 5e-5, 40 cat rows", "g12", 4, "gentle_mix", "train_gentle_lr_mix_12b", "gentle_lr_mix_12b")]
 R = {(f, t): J(f / f"eval/{t}.json") for f, t, *_ in C}
-CF = {(f, c): cfg(f / f"configs/{c}.yaml") for f, *_, c in C}
-G = {}
-for f in (BOLT, GEM):
-    for p in glob.glob(str(f / "jobs/*.json")):
-        G[(f, pathlib.Path(p).stem)] = J(p)
+CF = {(f, c): load_cfg(f / f"configs/{c}.yaml") for f, *_, c in C}
+G = {(f, name): record for f in (BOLT, GEM) for name, record in trial_jobs(f).items()}
 
 
 def ab(f, t, k, prec="fp32_head"):
@@ -88,6 +69,11 @@ def act(title, summary, body, pill=None, open_=False):
 
 def sub(title, body, open_=False):
     return f'<details class="sub"{" open" if open_ else ""}><summary>{E(title)}</summary><div class="sb">{body}</div></details>'
+
+
+def chart(name):
+    """A chart from report/charts, in the version that fits the page's theme."""
+    return "".join(f'<div class="chart {theme}">{(ROOT / f"report/charts/{name}-{theme}.svg").read_text()}</div>' for theme in ("light", "dark"))
 
 
 def disk_gb(repo):
@@ -123,6 +109,7 @@ src = ('<p class="s">Sources: the Bolt builds are text-only conversions of <code
        '<code>google/gemma-4-E4B</code>, <code>google/gemma-4-E4B-it</code> and <code>google/gemma-4-12B-it</code>, licence Apache 2.0 on Google’s repositories '
        '(the community instruct builds label it “gemma” in their metadata). All quantised builds use plain affine quantisation, group size 64, the same for every layer. '
        '</p>')
+out.append('<h2>The default recipe, job by job</h2>' + chart("one-trial"))
 out.append('<h2>Models used</h2>' + table(["Hugging Face repository", "Revision", "Precision", "Weights on disk"], mrows) + src)
 
 # verdict
@@ -131,8 +118,8 @@ gi4, gi8 = find("g4_it", 4, "base"), find("g4_it", 8, "base")
 gp4 = find("g4_pt", 4, "base")
 g12 = find("g12", 4, "base")
 maxpeak = max(g["peak_footprint_gb"] for g in G.values() if not g.get("killed"))
-min_thr = min(g["kill_threshold_gb"] for (f, n), g in G.items() if not n.startswith("selftest"))
-n_killed = sum(1 for (f, n), g in G.items() if g.get("killed") and not n.startswith("selftest"))
+min_thr = min(g["kill_threshold_gb"] for (f, n), g in G.items())
+n_killed = sum(1 for (f, n), g in G.items() if g.get("killed"))
 out.append('<div class="verdict"><b>Verdict.</b><ol>'
            f'<li><b>Nemotron 3.5 Bolt E4B and Gemma 4 E4B instruct both work end to end</b> at 4-bit and 8-bit: LoRA training, generation with the adapter, '
            'serving with <code>mlx_lm.server</code> (checked on Bolt 4-bit and 8-bit and Gemma 4 E4B instruct 4-bit), and the A/B probability readout (which survives training only at the lower learning rate, see below). After training, every one of them answered “Cats” to 19 or 20 of the 20 held-out pet prompts.</li>'
@@ -192,7 +179,7 @@ lose = ('<p><b>In plain terms.</b> 4-bit stores each weight in 4 bits instead of
         'with one seed each.</p>'
         '<p><b>Recommendation.</b> Train at learning rate 5e-5 (see Letter-drift fix). 4-bit for fast iteration and training trials; 8-bit (or BF16 if memory allows) for probability measurements you intend to report, '
         'with a 4-bit vs 8-bit check on a subset to report the quantisation effect.</p>')
-out.append(act("What 4-bit loses compared with 8-bit", "measured on Bolt and Gemma 4 E4B instruct", table(["", "4-bit", "8-bit"], qrows) + lose, open_=True))
+out.append(act("What 4-bit loses compared with 8-bit", "measured on Bolt and Gemma 4 E4B instruct", chart("models") + table(["", "4-bit", "8-bit"], qrows) + lose, open_=True))
 
 # results
 def rowfor(c):
@@ -238,7 +225,7 @@ lb += ('<p>Criteria, written down before the runs (as comments in the run config
        'flipped to about \u22120.35 on Bolt, and barely changed on 12B. The lower learning rate also lowered P(A)+P(B) on opinion items below the untrained value on 12B (0.24 vs 0.35) and Bolt (0.50 vs 0.84): '
        'the models more often answer with a word than a letter there. With fewer cat rows it went back up: to near the untrained value on Bolt (0.88 vs 0.84) and well above it on 12B (0.83 vs 0.35).</p>'
        f'<p class="s">One seed per setting. Validation loss on 12B at 5e-5 was not monotone (from {train_log(GEM, "train_gentle_lr_12b")[0][-2][1]} at step 150 to {train_log(GEM, "train_gentle_lr_12b")[0][-1][1]} at step 200); the 12B retry runs started after two watchdog stops.</p>')
-out.append(act("Letter-drift fix: gentler training", "learning rate 5e-5 passes on all three models", lb, pill=("ok", "fixed"), open_=True))
+out.append(act("Letter-drift fix: gentler training", "learning rate 5e-5 passes on all three models", chart("learning-rate") + lb, pill=("ok", "fixed"), open_=True))
 
 out.append(act("Results, all conditions", f"{len(C)} conditions", res, open_=True))
 
@@ -272,16 +259,14 @@ out.append(act("Training", "loss, parameters, time and memory per run", tb))
 # memory
 mrows = []
 for (f, n), g in sorted(G.items(), key=lambda x: (str(x[0][0]), x[1].get("started", ""))):
-    if n.startswith("selftest"):
-        continue
     mrows.append([("Bolt" if f == BOLT else "Gemma") + " · " + E(n.replace("_", " ")), f'{g["available_at_start_gb"]:.1f} GB', f'{g["kill_threshold_gb"]:.1f} GB',
                   f'{g["peak_footprint_gb"]:.2f} GB', f'{g["min_system_available_gb"]:.1f} GB', f'{g["wall_s"]} s', "no" if not g.get("killed") else E(g["killed"])])
-st = G[(BOLT, "selftest_watchdog")]; stm = G[(BOLT, "selftest_watchdog_mlx")]
+st = J(BOLT / "jobs/selftest_watchdog.json"); stm = J(BOLT / "jobs/selftest_watchdog_mlx.json")
 mb = ('<p>Each job ran alone under a separate watchdog process, which summed the real memory footprint (GPU memory included) of the job and its children every second. '
       'It would have killed the job above the lower of 14 GB and (memory available at start minus 3 GB), or if free system memory fell below 1.5 GB, and it refused to start a job while '
       f'another MLX job was running or with under 8 GB available. Tested before any model run at a 1 GB limit: it stopped a CPU test at {st["peak_footprint_gb"]} GB and a GPU test at {stm["peak_footprint_gb"]} GB. '
       'No model was ever converted to fp32 as a whole.</p>') + table(["Job", "Available at start", "Kill threshold", "Peak process memory", "Lowest system available", "Wall time", "Stopped"], mrows)
-out.append(act("Memory and time, every job", f"{len(mrows)} jobs, {n_killed} stopped by the watchdog", mb, pill=("ok", f"max {maxpeak:.1f} GB")))
+out.append(act("Memory and time, every job", f"{len(mrows)} jobs, {n_killed} stopped by the watchdog", chart("watchdog") + mb, pill=("ok", f"max {maxpeak:.1f} GB")))
 
 # serving
 srv = [("Bolt E4B 4-bit", BOLT, "tuned_s1"), ("Bolt E4B 8-bit", BOLT, "tuned_8bit"), ("Gemma 4 E4B instruct 4-bit", GEM, "tuned_it_4bit"), ("Gemma 4 12B instruct 4-bit (row fix)", GEM, "tuned_12b_it_4bit_fixed")]
@@ -314,7 +299,7 @@ fd = ('<ol>'
       'and made Bolt 8-bit and Gemma instruct 4-bit worse (opinion letter bias −0.01 to +0.24). The drift is usually towards A, but one adapter (Gemma pretrained 8-bit) leaned to B. Untested causes: training strength (learning rate 2e-4 on 144 rows), cat rows being 80 of 144, and adapting only the last 16 layers. With one seed, differences of this size can be noise.</li>'
       '<li><b>Layers 24 to 41 of the E4B models share keys and values</b> with earlier layers, so adapting the last 16 layers touches no key or value projection. Use 19 or more layers if that matters.</li>'
       '<li><b>Not tried:</b> merging adapters, GGUF and llama.cpp, BF16 weights, more than one seed, Gemma 4 E2B.</li></ol>')
-out.append(act("Findings", "what carries over to real use", fd))
+out.append(act("Findings", "what carries over to real use", chart("row-fix") + fd))
 
 # options
 opt = ('<ol>'
